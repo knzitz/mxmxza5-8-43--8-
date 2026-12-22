@@ -31,7 +31,7 @@ type Receipt = {
   created_at: string;
 };
 
-type ReviewDraft = { description: string; expenseDate: string; currency: string; amount: string; tax: string };
+type ReviewDraft = { description: string; expenseDate: string; currency: string; amount: string; tax: string; vatRecoverable: boolean };
 
 const sha256Hex = async (file: File) => {
   const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
@@ -49,10 +49,11 @@ const defaultDraft = (receipt: Receipt, baseCurrency: string): ReviewDraft => {
     currency: receipt.currency_code ?? baseCurrency,
     amount: net != null ? String(net) : "",
     tax: String(tax),
+    vatRecoverable: true,
   };
 };
 
-const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: string; baseCurrency: string }) => {
+const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered }: { organizationId: string; baseCurrency: string; vatRegistered: boolean }) => {
   const { toast } = useToast();
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [loading, setLoading] = useState(true);
@@ -169,6 +170,7 @@ const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: strin
       p_currency_code: draft.currency,
       p_amount: amount,
       p_tax_amount: tax,
+      p_vat_recoverable: vatRegistered && draft.vatRecoverable,
     });
     setApprovingId(null);
     if (error) {
@@ -251,10 +253,18 @@ const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: strin
                       <Input id={`receipt-tax-${receipt.id}`} type="number" min="0" step="0.01" value={draft.tax} onChange={(event) => updateDraft(receipt, { tax: event.target.value })} />
                     </div>
                     <div className="flex flex-wrap items-end justify-between gap-3 lg:col-span-5">
-                      <p className="text-sm text-muted-foreground">
-                        Total {formatAmount(Number(draft.amount || 0) + Number(draft.tax || 0))} {draft.currency}
-                        {receipt.total_amount != null && <> · read as {formatAmount(receipt.total_amount)} {receipt.currency_code}</>}
-                      </p>
+                      <div className="space-y-2">
+                        <p className="text-sm text-muted-foreground">
+                          Total {formatAmount(Number(draft.amount || 0) + Number(draft.tax || 0))} {draft.currency}
+                          {receipt.total_amount != null && <> · read as {formatAmount(receipt.total_amount)} {receipt.currency_code}</>}
+                        </p>
+                        {vatRegistered && (
+                          <label className="flex items-center gap-2 text-sm">
+                            <input type="checkbox" checked={draft.vatRecoverable} onChange={(event) => updateDraft(receipt, { vatRecoverable: event.target.checked })} />
+                            Tax is recoverable input VAT
+                          </label>
+                        )}
+                      </div>
                       <Button type="button" onClick={() => void approve(receipt)} disabled={approvingId === receipt.id}>
                         {approvingId === receipt.id ? "Approving…" : "Approve as expense"}
                       </Button>
