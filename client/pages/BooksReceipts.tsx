@@ -53,7 +53,7 @@ const defaultDraft = (receipt: Receipt, baseCurrency: string): ReviewDraft => {
   };
 };
 
-const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered }: { organizationId: string; baseCurrency: string; vatRegistered: boolean }) => {
+const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved }: { organizationId: string; baseCurrency: string; vatRegistered: boolean; onApproved: () => Promise<void> }) => {
   const { toast } = useToast();
   const [receipts, setReceipts] = useState<Receipt[]>([]);
   const [loading, setLoading] = useState(true);
@@ -183,7 +183,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered }: { organi
       delete next[receipt.id];
       return next;
     });
-    await loadReceipts();
+    await onApproved();
   };
 
   return (
