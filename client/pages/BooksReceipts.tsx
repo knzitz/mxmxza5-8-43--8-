@@ -26,12 +26,13 @@ type Receipt = {
   currency_code: string | null;
   subtotal_amount: number | null;
   tax_amount: number | null;
+  tip_amount: number | null;
   total_amount: number | null;
   validation_notes: string | null;
   created_at: string;
 };
 
-type ReviewDraft = { description: string; expenseDate: string; currency: string; amount: string; tax: string; vatRecoverable: boolean };
+type ReviewDraft = { description: string; expenseDate: string; currency: string; amount: string; tip: string; tax: string; vatRecoverable: boolean; acceptTotalDifference: boolean };
 
 const sha256Hex = async (file: File) => {
   const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
@@ -42,16 +43,24 @@ const formatAmount = (value: number) => value.toLocaleString(undefined, { maximu
 
 const defaultDraft = (receipt: Receipt, baseCurrency: string): ReviewDraft => {
   const tax = receipt.tax_amount ?? 0;
-  const net = receipt.subtotal_amount ?? (receipt.total_amount != null ? receipt.total_amount - tax : null);
+  const tip = receipt.tip_amount ?? 0;
+  const net = receipt.subtotal_amount ?? (receipt.total_amount != null ? receipt.total_amount - tax - tip : null);
   return {
     description: receipt.vendor ?? receipt.file_name,
-    expenseDate: receipt.receipt_date ?? new Date().toISOString().slice(0, 10),
+    expenseDate: receipt.receipt_date ?? "",
     currency: receipt.currency_code ?? baseCurrency,
     amount: net != null ? String(net) : "",
-    tax: String(tax),
-    vatRecoverable: true,
+    tip: receipt.tip_amount != null ? String(receipt.tip_amount) : "",
+    tax: receipt.tax_amount != null ? String(receipt.tax_amount) : "",
+    vatRecoverable: tax > 0,
+    acceptTotalDifference: false,
   };
 };
+
+const enteredTotal = (draft: ReviewDraft) => Number(draft.amount || 0) + Number(draft.tip || 0) + Number(draft.tax || 0);
+
+const totalDiffers = (receipt: Receipt, draft: ReviewDraft) =>
+  receipt.total_amount != null && Math.abs(enteredTotal(draft) - receipt.total_amount) > Math.max(1, receipt.total_amount * 0.005);
 
 const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved }: { organizationId: string; baseCurrency: string; vatRegistered: boolean; onApproved: () => Promise<void> }) => {
   const { toast } = useToast();
@@ -64,7 +73,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
   const loadReceipts = useCallback(async () => {
     const { data, error } = await supabase
       .from("books_receipts")
-      .select("id,file_name,receipt_url,status,error_message,vendor,receipt_date,currency_code,subtotal_amount,tax_amount,total_amount,validation_notes,created_at")
+      .select("id,file_name,receipt_url,status,error_message,vendor,receipt_date,currency_code,subtotal_amount,tax_amount,tip_amount,total_amount,validation_notes,created_at")
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: false })
       .limit(100);
@@ -156,9 +165,10 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
   const approve = async (receipt: Receipt) => {
     const draft = draftFor(receipt);
     const amount = Number(draft.amount);
+    const tip = Number(draft.tip || 0);
     const tax = Number(draft.tax || 0);
-    if (!draft.description.trim() || !draft.expenseDate || !(amount > 0) || !(tax >= 0)) {
-      toast({ title: "Check the receipt details", description: "Enter a description, a date, an amount above zero, and a tax amount of zero or more.", variant: "destructive" });
+    if (!draft.description.trim() || !draft.expenseDate || !(amount > 0) || !(tip >= 0) || !(tax >= 0)) {
+      toast({ title: "Check the receipt details", description: "Enter a description, a date, an amount above zero, and tip and tax of zero or more.", variant: "destructive" });
       return;
     }
 
@@ -168,7 +178,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
       p_description: draft.description.trim(),
       p_expense_date: draft.expenseDate,
       p_currency_code: draft.currency,
-      p_amount: amount,
+      p_amount: amount + tip,
       p_tax_amount: tax,
       p_vat_recoverable: vatRegistered && draft.vatRecoverable,
     });
@@ -229,7 +239,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
                 {receipt.validation_notes && isReady && <p className="text-sm text-amber-700">{receipt.validation_notes}</p>}
 
                 {isReady && (
-                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
                     <div className="space-y-1 lg:col-span-2">
                       <label className="text-xs font-medium" htmlFor={`receipt-description-${receipt.id}`}>Vendor / description</label>
                       <Input id={`receipt-description-${receipt.id}`} value={draft.description} onChange={(event) => updateDraft(receipt, { description: event.target.value })} />
@@ -249,15 +259,25 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
                       <Input id={`receipt-amount-${receipt.id}`} type="number" min="0" step="0.01" value={draft.amount} onChange={(event) => updateDraft(receipt, { amount: event.target.value })} />
                     </div>
                     <div className="space-y-1">
+                      <label className="text-xs font-medium" htmlFor={`receipt-tip-${receipt.id}`}>Tip / service charge</label>
+                      <Input id={`receipt-tip-${receipt.id}`} type="number" min="0" step="0.01" value={draft.tip} onChange={(event) => updateDraft(receipt, { tip: event.target.value })} />
+                    </div>
+                    <div className="space-y-1">
                       <label className="text-xs font-medium" htmlFor={`receipt-tax-${receipt.id}`}>Tax</label>
                       <Input id={`receipt-tax-${receipt.id}`} type="number" min="0" step="0.01" value={draft.tax} onChange={(event) => updateDraft(receipt, { tax: event.target.value })} />
                     </div>
-                    <div className="flex flex-wrap items-end justify-between gap-3 lg:col-span-5">
+                    <div className="flex flex-wrap items-end justify-between gap-3 lg:col-span-6">
                       <div className="space-y-2">
                         <p className="text-sm text-muted-foreground">
-                          Total {formatAmount(Number(draft.amount || 0) + Number(draft.tax || 0))} {draft.currency}
+                          Total {formatAmount(enteredTotal(draft))} {draft.currency}
                           {receipt.total_amount != null && <> · read as {formatAmount(receipt.total_amount)} {receipt.currency_code}</>}
                         </p>
+                        {totalDiffers(receipt, draft) && (
+                          <label className="flex items-center gap-2 text-sm text-amber-700">
+                            <input type="checkbox" checked={draft.acceptTotalDifference} onChange={(event) => updateDraft(receipt, { acceptTotalDifference: event.target.checked })} />
+                            Approve even though the total differs from the receipt
+                          </label>
+                        )}
                         {vatRegistered && (
                           <label className="flex items-center gap-2 text-sm">
                             <input type="checkbox" checked={draft.vatRecoverable} onChange={(event) => updateDraft(receipt, { vatRecoverable: event.target.checked })} />
@@ -265,7 +285,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
                           </label>
                         )}
                       </div>
-                      <Button type="button" onClick={() => void approve(receipt)} disabled={approvingId === receipt.id}>
+                      <Button type="button" onClick={() => void approve(receipt)} disabled={approvingId === receipt.id || (totalDiffers(receipt, draft) && !draft.acceptTotalDifference)}>
                         {approvingId === receipt.id ? "Approving…" : "Approve as expense"}
                       </Button>
                     </div>

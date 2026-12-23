@@ -530,7 +530,7 @@ export const importBankCSV = onRequest({ region: "us-central1", timeoutSeconds: 
 const receiptSecrets = [...runtimeSecrets, "GEMINI_API_KEY"];
 const RECEIPT_MODELS = { primary: "gemini-3.1-flash-lite", fallback: "gemini-3.8-flash" };
 const SUPPORTED_RECEIPT_CURRENCIES = ["UGX", "USD", "EUR", "GBP", "KES", "TZS", "RWF"];
-const RECEIPT_PROMPT = "Read this receipt. Return the vendor name, the receipt date as YYYY-MM-DD, the ISO 4217 currency code, the subtotal before tax, the tax amount, and the final total. Use plain numbers without thousands separators. Use null for any value not clearly printed. Do not guess.";
+const RECEIPT_PROMPT = "Read this receipt. Return the vendor name, the receipt date as YYYY-MM-DD, the ISO 4217 currency code, the subtotal before tax, the tax amount, the tip or service charge, and the final total. Use plain numbers without thousands separators. Use null for any value not clearly printed. Do not guess.";
 const receiptSchema = {
   type: "OBJECT",
   properties: {
@@ -539,9 +539,10 @@ const receiptSchema = {
     currency_code: { type: "STRING", nullable: true },
     subtotal: { type: "NUMBER", nullable: true },
     tax_amount: { type: "NUMBER", nullable: true },
+    tip_amount: { type: "NUMBER", nullable: true },
     total_amount: { type: "NUMBER", nullable: true },
   },
-  required: ["vendor", "receipt_date", "currency_code", "subtotal", "tax_amount", "total_amount"],
+  required: ["vendor", "receipt_date", "currency_code", "subtotal", "tax_amount", "tip_amount", "total_amount"],
 };
 
 type ReceiptExtraction = {
@@ -550,6 +551,7 @@ type ReceiptExtraction = {
   currency_code: string | null;
   subtotal: number | null;
   tax_amount: number | null;
+  tip_amount: number | null;
   total_amount: number | null;
 };
 
@@ -582,9 +584,10 @@ function receiptProblems(extraction: ReceiptExtraction): string[] {
   if (!extraction.total_amount || extraction.total_amount <= 0) problems.push("total not found");
   if (!extraction.receipt_date || Number.isNaN(Date.parse(extraction.receipt_date))) problems.push("date not found");
   if (!extraction.currency_code || !SUPPORTED_RECEIPT_CURRENCIES.includes(extraction.currency_code)) problems.push("currency not found");
-  if (extraction.subtotal != null && extraction.tax_amount != null && extraction.total_amount != null) {
-    const difference = Math.abs(extraction.subtotal + extraction.tax_amount - extraction.total_amount);
-    if (difference > Math.max(1, extraction.total_amount * 0.005)) problems.push("subtotal plus tax does not match total");
+  if (extraction.subtotal != null && extraction.total_amount != null) {
+    const charged = extraction.subtotal + (extraction.tax_amount ?? 0) + (extraction.tip_amount ?? 0);
+    const difference = Math.abs(charged - extraction.total_amount);
+    if (difference > Math.max(1, extraction.total_amount * 0.005)) problems.push("subtotal, tax and tip do not match total");
   }
   return problems;
 }
@@ -639,6 +642,7 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
         currency_code: extraction.currency_code,
         subtotal_amount: extraction.subtotal,
         tax_amount: extraction.tax_amount,
+        tip_amount: extraction.tip_amount,
         total_amount: extraction.total_amount,
         model_used: modelUsed,
         validation_notes: problems.length ? `Check before approving: ${problems.join("; ")}.` : null,
