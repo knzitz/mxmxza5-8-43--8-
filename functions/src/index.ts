@@ -529,6 +529,7 @@ export const importBankCSV = onRequest({ region: "us-central1", timeoutSeconds: 
 
 const receiptSecrets = [...runtimeSecrets, "GEMINI_API_KEY"];
 const RECEIPT_MODELS = { primary: "gemini-3.1-flash-lite", fallback: "gemini-3.8-flash" };
+const RECEIPT_MODEL_TIMEOUT_MS = 60_000;
 const SUPPORTED_RECEIPT_CURRENCIES = ["UGX", "USD", "EUR", "GBP", "KES", "TZS", "RWF"];
 const RECEIPT_PROMPT = "Read this receipt. Return the vendor name, the receipt date as YYYY-MM-DD, the ISO 4217 currency code, the subtotal before tax, the tax amount, and the final total. Use plain numbers without thousands separators. Use null for any value not clearly printed. Do not guess.";
 const receiptSchema = {
@@ -569,6 +570,7 @@ async function extractReceipt(model: string, file: Buffer, mimeType: string): Pr
       contents: [{ parts: [{ inline_data: { mime_type: mimeType, data: file.toString("base64") } }, { text: RECEIPT_PROMPT }] }],
       generationConfig: { responseMimeType: "application/json", responseSchema: receiptSchema, temperature: 0 },
     }),
+    signal: AbortSignal.timeout(RECEIPT_MODEL_TIMEOUT_MS),
   });
   if (!response.ok) throw new Error(`Receipt reading failed with status ${response.status}`);
   const body = await response.json() as { candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }> };
