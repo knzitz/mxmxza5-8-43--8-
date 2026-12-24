@@ -15,23 +15,52 @@ const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const POLL_INTERVAL_MS = 5000;
 const ALLOWED_EXTENSIONS = ["jpg", "jpeg", "png", "webp", "pdf"];
 
+type DocumentKind = "receipt" | "supplier_invoice" | "sales_invoice";
+
+const DOCUMENT_KINDS: Array<{ value: DocumentKind; label: string }> = [
+  { value: "receipt", label: "Receipt" },
+  { value: "supplier_invoice", label: "Supplier invoice" },
+  { value: "sales_invoice", label: "Sales invoice" },
+];
+
+const documentKindLabel = (kind: DocumentKind) => DOCUMENT_KINDS.find((option) => option.value === kind)?.label ?? "Receipt";
+
 type Receipt = {
   id: string;
   file_name: string;
   receipt_url: string;
   status: "pending" | "processing" | "ready" | "failed" | "approved";
   error_message: string | null;
+  document_kind: DocumentKind;
   vendor: string | null;
   receipt_date: string | null;
+  invoice_number: string | null;
+  due_date: string | null;
   currency_code: string | null;
   subtotal_amount: number | null;
   tax_amount: number | null;
+  tip_amount: number | null;
   total_amount: number | null;
   validation_notes: string | null;
   created_at: string;
 };
 
-type ReviewDraft = { description: string; expenseDate: string; currency: string; amount: string; tax: string };
+type TaxRate = { id: string; name: string; rate_percentage: number; effective_from: string; effective_to: string | null };
+
+type ReviewDraft = {
+  description: string;
+  invoiceNumber: string;
+  expenseDate: string;
+  dueDate: string;
+  currency: string;
+  total: string;
+  tip: string;
+  tax: string;
+  taxRateId: string;
+  vatRecoverable: boolean;
+  acceptTotalDifference: boolean;
+  totalOverrideReason: string;
+};
 
 const sha256Hex = async (file: File) => {
   const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
@@ -40,35 +69,72 @@ const sha256Hex = async (file: File) => {
 
 const formatAmount = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
 
-const defaultDraft = (receipt: Receipt, baseCurrency: string): ReviewDraft => {
+const todayLocal = () => new Date().toLocaleDateString("en-CA");
+
+const dateNotOnReceipt = (receipt: Receipt) => !(receipt.receipt_date && receipt.receipt_date <= todayLocal());
+
+const roundCents = (value: number) => Math.round(value * 100) / 100;
+
+const ratesOn = (taxRates: TaxRate[], date: string) =>
+  taxRates.filter((rate) => rate.effective_from <= date && (!rate.effective_to || rate.effective_to >= date));
+
+const fieldLabels = (kind: DocumentKind) => {
+  if (kind === "receipt") {
+    return { party: "Vendor / description", date: "Date", total: "Total on receipt", subtotal: "Amount before tax (calculated)", notOnDocument: "Date not on receipt", approve: "Approve as expense" };
+  }
+  if (kind === "supplier_invoice") {
+    return { party: "Supplier", date: "Invoice date", total: "Total on invoice", subtotal: "Amount before tax (calculated)", notOnDocument: "Date not on invoice", approve: "Approve as expense" };
+  }
+  return { party: "Customer", date: "Issue date", total: "Total on invoice", subtotal: "Subtotal before tax (calculated)", notOnDocument: "Date not on invoice", approve: "Create sales invoice" };
+};
+
+const defaultDraft = (receipt: Receipt, baseCurrency: string, taxRates: TaxRate[]): ReviewDraft => {
+  const isReceipt = receipt.document_kind === "receipt";
   const tax = receipt.tax_amount ?? 0;
-  const net = receipt.subtotal_amount ?? (receipt.total_amount != null ? receipt.total_amount - tax : null);
+  const tip = isReceipt ? receipt.tip_amount ?? 0 : 0;
+  const total = receipt.total_amount ?? (receipt.subtotal_amount != null ? receipt.subtotal_amount + tax + tip : null);
+  const expenseDate = dateNotOnReceipt(receipt) ? todayLocal() : receipt.receipt_date ?? todayLocal();
+  const defaultRate = ratesOn(taxRates, expenseDate)[0];
   return {
     description: receipt.vendor ?? receipt.file_name,
-    expenseDate: receipt.receipt_date ?? new Date().toISOString().slice(0, 10),
+    invoiceNumber: receipt.invoice_number ?? "",
+    expenseDate,
+    dueDate: receipt.due_date ?? expenseDate,
     currency: receipt.currency_code ?? baseCurrency,
-    amount: net != null ? String(net) : "",
-    tax: String(tax),
+    total: total != null ? String(total) : "",
+    tip: isReceipt && receipt.tip_amount != null ? String(receipt.tip_amount) : "",
+    tax: receipt.tax_amount != null ? String(receipt.tax_amount) : "",
+    taxRateId: tax > 0 && defaultRate ? defaultRate.id : "none",
+    vatRecoverable: tax > 0,
+    acceptTotalDifference: false,
+    totalOverrideReason: "",
   };
 };
 
-const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: string; baseCurrency: string }) => {
+const amountBeforeTax = (draft: ReviewDraft) => roundCents(Number(draft.total || 0) - Number(draft.tax || 0) - Number(draft.tip || 0));
+
+const totalDiffers = (receipt: Receipt, draft: ReviewDraft) =>
+  receipt.total_amount != null && Math.abs(Number(draft.total || 0) - receipt.total_amount) > Math.max(1, receipt.total_amount * 0.005);
+
+const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved }: { organizationId: string; baseCurrency: string; vatRegistered: boolean; onApproved: () => Promise<void> }) => {
   const { toast } = useToast();
   const [receipts, setReceipts] = useState<Receipt[]>([]);
+  const [taxRates, setTaxRates] = useState<TaxRate[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [uploadKind, setUploadKind] = useState<DocumentKind>("receipt");
   const [approvingId, setApprovingId] = useState<string | null>(null);
   const [edits, setEdits] = useState<Record<string, Partial<ReviewDraft>>>({});
 
   const loadReceipts = useCallback(async () => {
     const { data, error } = await supabase
       .from("books_receipts")
-      .select("id,file_name,receipt_url,status,error_message,vendor,receipt_date,currency_code,subtotal_amount,tax_amount,total_amount,validation_notes,created_at")
+      .select("id,file_name,receipt_url,status,error_message,document_kind,vendor,receipt_date,invoice_number,due_date,currency_code,subtotal_amount,tax_amount,tip_amount,total_amount,validation_notes,created_at")
       .eq("organization_id", organizationId)
       .order("created_at", { ascending: false })
       .limit(100);
     if (error) {
-      toast({ title: "Receipts could not load", description: error.message, variant: "destructive" });
+      toast({ title: "Documents could not load", description: error.message, variant: "destructive" });
     } else {
       setReceipts((data ?? []) as Receipt[]);
     }
@@ -78,6 +144,25 @@ const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: strin
   useEffect(() => {
     void loadReceipts();
   }, [loadReceipts]);
+
+  useEffect(() => {
+    const loadTaxRates = async () => {
+      const { data, error } = await supabase
+        .from("books_tax_rates")
+        .select("id,name,rate_percentage,effective_from,effective_to")
+        .eq("organization_id", organizationId)
+        .eq("tax_scope", "invoice")
+        .eq("is_active", true)
+        .not("confirmed_at", "is", null)
+        .order("effective_from", { ascending: false });
+      if (error) {
+        toast({ title: "Tax rates could not load", description: error.message, variant: "destructive" });
+        return;
+      }
+      setTaxRates((data ?? []) as TaxRate[]);
+    };
+    void loadTaxRates();
+  }, [organizationId, toast]);
 
   const hasActiveReceipt = receipts.some((item) => item.status === "pending" || item.status === "processing");
   useEffect(() => {
@@ -92,11 +177,11 @@ const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: strin
     if (!file) return;
     const extension = file.name.split(".").pop()?.toLowerCase() ?? "";
     if (!ALLOWED_EXTENSIONS.includes(extension)) {
-      toast({ title: "Choose a receipt image or PDF", description: "Upload a JPG, PNG, WEBP, or PDF file.", variant: "destructive" });
+      toast({ title: "Choose an image or PDF", description: "Upload a JPG, PNG, WEBP, or PDF file.", variant: "destructive" });
       return;
     }
     if (file.size > MAX_FILE_BYTES) {
-      toast({ title: "File is too large", description: "Receipts must be 5 MB or smaller.", variant: "destructive" });
+      toast({ title: "File is too large", description: "Documents must be 5 MB or smaller.", variant: "destructive" });
       return;
     }
 
@@ -116,7 +201,7 @@ const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: strin
         .maybeSingle();
       if (duplicateError) throw duplicateError;
       if (duplicate) {
-        toast({ title: "Receipt already uploaded", description: `${duplicate.file_name} is already in your receipts.`, variant: "destructive" });
+        toast({ title: "Document already uploaded", description: `${duplicate.file_name} is already in your documents.`, variant: "destructive" });
         return;
       }
 
@@ -129,24 +214,25 @@ const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: strin
         storage_key: uploaded.filename,
         receipt_url: uploaded.publicUrl,
         file_sha256: fileHash,
+        document_kind: uploadKind,
         uploaded_by: userData.user.id,
         status: "pending",
       });
       if (error) {
-        if (error.code === "23505") throw new Error("This receipt was just uploaded. Refresh the list to see it.");
+        if (error.code === "23505") throw new Error("This document was just uploaded. Refresh the list to see it.");
         throw error;
       }
 
-      toast({ title: "Receipt uploaded", description: "It will appear for review once it has been read." });
+      toast({ title: `${documentKindLabel(uploadKind)} uploaded`, description: "It will appear for review once it has been read." });
       await loadReceipts();
     } catch (error) {
-      toast({ title: "Receipt upload failed", description: error instanceof Error ? error.message : "Please try again.", variant: "destructive" });
+      toast({ title: "Upload failed", description: error instanceof Error ? error.message : "Please try again.", variant: "destructive" });
     } finally {
       setUploading(false);
     }
   };
 
-  const draftFor = (receipt: Receipt): ReviewDraft => ({ ...defaultDraft(receipt, baseCurrency), ...edits[receipt.id] });
+  const draftFor = (receipt: Receipt): ReviewDraft => ({ ...defaultDraft(receipt, baseCurrency, taxRates), ...edits[receipt.id] });
 
   const updateDraft = (receipt: Receipt, patch: Partial<ReviewDraft>) => {
     setEdits((current) => ({ ...current, [receipt.id]: { ...current[receipt.id], ...patch } }));
@@ -154,67 +240,115 @@ const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: strin
 
   const approve = async (receipt: Receipt) => {
     const draft = draftFor(receipt);
-    const amount = Number(draft.amount);
+    const kind = receipt.document_kind;
+    const amount = amountBeforeTax(draft);
+    const tip = Number(draft.tip || 0);
     const tax = Number(draft.tax || 0);
-    if (!draft.description.trim() || !draft.expenseDate || !(amount > 0) || !(tax >= 0)) {
-      toast({ title: "Check the receipt details", description: "Enter a description, a date, an amount above zero, and a tax amount of zero or more.", variant: "destructive" });
+    if (!draft.description.trim() || !draft.expenseDate || !(amount > 0) || !(tip >= 0) || !(tax >= 0)) {
+      toast({ title: "Check the document details", description: "Enter a name, a date, an amount above zero, and tax of zero or more.", variant: "destructive" });
+      return;
+    }
+    if (kind !== "receipt" && !draft.invoiceNumber.trim()) {
+      toast({ title: "Enter the invoice number", description: "Invoices need their number to be recorded.", variant: "destructive" });
+      return;
+    }
+    if (kind === "sales_invoice" && (!draft.dueDate || draft.dueDate < draft.expenseDate)) {
+      toast({ title: "Check the due date", description: "Enter a due date on or after the issue date.", variant: "destructive" });
+      return;
+    }
+    if (kind === "sales_invoice" && tax > 0 && draft.taxRateId === "none") {
+      toast({ title: "Choose the tax rate", description: "Select the tax rate that applies to this invoice, or set tax to zero.", variant: "destructive" });
       return;
     }
 
+    const overrideTotal = draft.acceptTotalDifference && totalDiffers(receipt, draft);
+    const overrideReason = overrideTotal ? draft.totalOverrideReason.trim() : null;
     setApprovingId(receipt.id);
-    const { error } = await supabase.rpc("approve_books_receipt", {
-      p_receipt_id: receipt.id,
-      p_description: draft.description.trim(),
-      p_expense_date: draft.expenseDate,
-      p_currency_code: draft.currency,
-      p_amount: amount,
-      p_tax_amount: tax,
-    });
+    const { error } = kind === "sales_invoice"
+      ? await supabase.rpc("approve_books_sales_invoice", {
+          p_receipt_id: receipt.id,
+          p_invoice_number: draft.invoiceNumber.trim(),
+          p_customer_name: draft.description.trim(),
+          p_issue_date: draft.expenseDate,
+          p_due_date: draft.dueDate,
+          p_currency_code: draft.currency,
+          p_subtotal: amount,
+          p_tax_amount: tax,
+          p_tax_rate_id: draft.taxRateId && draft.taxRateId !== "none" ? draft.taxRateId : null,
+          p_total_override: overrideTotal,
+          p_total_override_reason: overrideReason,
+          p_date_not_on_receipt: dateNotOnReceipt(receipt),
+        })
+      : await supabase.rpc("approve_books_receipt", {
+          p_receipt_id: receipt.id,
+          p_description: kind === "supplier_invoice" ? `${draft.description.trim()} - Invoice ${draft.invoiceNumber.trim()}` : draft.description.trim(),
+          p_expense_date: draft.expenseDate,
+          p_currency_code: draft.currency,
+          p_amount: roundCents(amount + tip),
+          p_tax_amount: tax,
+          p_vat_recoverable: vatRegistered && draft.vatRecoverable,
+          p_total_override: overrideTotal,
+          p_total_override_reason: overrideReason,
+          p_date_not_on_receipt: dateNotOnReceipt(receipt),
+        });
     setApprovingId(null);
     if (error) {
-      toast({ title: "Receipt could not be approved", description: error.message, variant: "destructive" });
+      toast({ title: `${kind === "sales_invoice" ? "Invoice" : "Document"} could not be approved`, description: error.message, variant: "destructive" });
       return;
     }
-    toast({ title: "Expense created", description: "The receipt is now a Books expense and has been posted to the ledger." });
+    toast(kind === "sales_invoice"
+      ? { title: "Sales invoice created", description: "The scanned invoice is now in Books invoices as sent." }
+      : { title: "Expense created", description: "The document is now a Books expense and has been posted to the ledger." });
     setEdits((current) => {
       const next = { ...current };
       delete next[receipt.id];
       return next;
     });
-    await loadReceipts();
+    await onApproved();
   };
 
   return (
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <CardTitle>Upload receipt</CardTitle>
-          <p className="text-sm text-muted-foreground">Upload a receipt photo or PDF. It is read automatically; you review and approve it before it becomes an expense.</p>
+          <CardTitle>Upload document</CardTitle>
+          <p className="text-sm text-muted-foreground">Upload a receipt, supplier invoice, or sales invoice as a photo or PDF. It is read automatically; you review it before it is saved to Books.</p>
         </CardHeader>
         <CardContent className="space-y-3">
-          <Input type="file" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf" disabled={uploading} onChange={(event) => void uploadReceipt(event)} aria-label="Receipt file" />
-          {uploading && <p className="text-sm text-muted-foreground">Uploading receipt…</p>}
+          <div className="space-y-1">
+            <label className="text-xs font-medium" htmlFor="document-kind">Document type</label>
+            <select id="document-kind" className="flex h-10 w-full max-w-xs rounded-md border border-input bg-background px-3 text-sm" value={uploadKind} disabled={uploading} onChange={(event) => setUploadKind(event.target.value as DocumentKind)}>
+              {DOCUMENT_KINDS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+            </select>
+            {uploadKind === "sales_invoice" && <p className="text-xs text-muted-foreground">Sales invoices are saved as sent. Recording payment and sending to the customer stay in the invoice list.</p>}
+          </div>
+          <Input type="file" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf" disabled={uploading} onChange={(event) => void uploadReceipt(event)} aria-label="Document file" />
+          {uploading && <p className="text-sm text-muted-foreground">Uploading document…</p>}
         </CardContent>
       </Card>
 
       <Card className="overflow-hidden">
         <CardHeader className="flex flex-row items-center justify-between space-y-0 border-b bg-muted/20">
-          <CardTitle>Receipts</CardTitle>
+          <CardTitle>Documents</CardTitle>
           <Button type="button" variant="outline" size="sm" onClick={() => void loadReceipts()} disabled={loading}>
             <RefreshCw className="mr-2 h-4 w-4" />Refresh
           </Button>
         </CardHeader>
         <CardContent className="space-y-4 p-4">
-          {receipts.length === 0 && <p className="text-sm text-muted-foreground">{loading ? "Loading receipts…" : "No receipts uploaded yet."}</p>}
+          {receipts.length === 0 && <p className="text-sm text-muted-foreground">{loading ? "Loading documents…" : "No documents uploaded yet."}</p>}
           {receipts.map((receipt) => {
             const draft = draftFor(receipt);
             const isReady = receipt.status === "ready";
+            const kind = receipt.document_kind;
+            const labels = fieldLabels(kind);
+            const isInvoice = kind !== "receipt";
+            const applicableRates = ratesOn(taxRates, draft.expenseDate);
             return (
               <div key={receipt.id} className="space-y-3 rounded-md border p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <p className="font-medium">{receipt.file_name}</p>
-                    <p className="text-xs text-muted-foreground">{new Date(receipt.created_at).toLocaleString("en-GB")}</p>
+                    <p className="text-xs text-muted-foreground">{documentKindLabel(kind)} · uploaded {new Date(receipt.created_at).toLocaleString("en-GB")}</p>
                   </div>
                   <div className="flex items-center gap-2">
                     <Badge variant={receipt.status === "failed" ? "destructive" : receipt.status === "ready" || receipt.status === "approved" ? "default" : "outline"}>{receipt.status}</Badge>
@@ -223,19 +357,32 @@ const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: strin
                 </div>
 
                 {receipt.status === "failed" && receipt.error_message && <p className="text-sm text-destructive">{receipt.error_message}</p>}
-                {receipt.status === "approved" && <p className="text-sm text-muted-foreground">Approved and recorded as an expense.</p>}
+                {receipt.status === "approved" && <p className="text-sm text-muted-foreground">{kind === "sales_invoice" ? "Approved and saved as a sales invoice." : "Approved and recorded as an expense."}</p>}
                 {receipt.validation_notes && isReady && <p className="text-sm text-amber-700">{receipt.validation_notes}</p>}
 
                 {isReady && (
-                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-8">
                     <div className="space-y-1 lg:col-span-2">
-                      <label className="text-xs font-medium" htmlFor={`receipt-description-${receipt.id}`}>Vendor / description</label>
+                      <label className="text-xs font-medium" htmlFor={`receipt-description-${receipt.id}`}>{labels.party}</label>
                       <Input id={`receipt-description-${receipt.id}`} value={draft.description} onChange={(event) => updateDraft(receipt, { description: event.target.value })} />
                     </div>
+                    {isInvoice && (
+                      <div className="space-y-1">
+                        <label className="text-xs font-medium" htmlFor={`receipt-invoice-number-${receipt.id}`}>Invoice number</label>
+                        <Input id={`receipt-invoice-number-${receipt.id}`} value={draft.invoiceNumber} onChange={(event) => updateDraft(receipt, { invoiceNumber: event.target.value })} />
+                      </div>
+                    )}
                     <div className="space-y-1">
-                      <label className="text-xs font-medium" htmlFor={`receipt-date-${receipt.id}`}>Date</label>
+                      <label className="text-xs font-medium" htmlFor={`receipt-date-${receipt.id}`}>{labels.date}</label>
                       <Input id={`receipt-date-${receipt.id}`} type="date" value={draft.expenseDate} onChange={(event) => updateDraft(receipt, { expenseDate: event.target.value })} />
+                      {dateNotOnReceipt(receipt) && <p className="text-xs text-amber-700">{labels.notOnDocument}</p>}
                     </div>
+                    {kind === "sales_invoice" && (
+                      <div className="space-y-1">
+                        <label className="text-xs font-medium" htmlFor={`receipt-due-${receipt.id}`}>Due date</label>
+                        <Input id={`receipt-due-${receipt.id}`} type="date" value={draft.dueDate} onChange={(event) => updateDraft(receipt, { dueDate: event.target.value })} />
+                      </div>
+                    )}
                     <div className="space-y-1">
                       <label className="text-xs font-medium" htmlFor={`receipt-currency-${receipt.id}`}>Currency</label>
                       <select id={`receipt-currency-${receipt.id}`} className="flex h-10 w-full rounded-md border border-input bg-background px-3 text-sm" value={draft.currency} onChange={(event) => updateDraft(receipt, { currency: event.target.value })}>
@@ -243,20 +390,57 @@ const BooksReceipts = ({ organizationId, baseCurrency }: { organizationId: strin
                       </select>
                     </div>
                     <div className="space-y-1">
-                      <label className="text-xs font-medium" htmlFor={`receipt-amount-${receipt.id}`}>Amount before tax</label>
-                      <Input id={`receipt-amount-${receipt.id}`} type="number" min="0" step="0.01" value={draft.amount} onChange={(event) => updateDraft(receipt, { amount: event.target.value })} />
+                      <label className="text-xs font-medium" htmlFor={`receipt-total-${receipt.id}`}>{labels.total}</label>
+                      <Input id={`receipt-total-${receipt.id}`} type="number" min="0" step="0.01" value={draft.total} onChange={(event) => updateDraft(receipt, { total: event.target.value })} />
                     </div>
                     <div className="space-y-1">
                       <label className="text-xs font-medium" htmlFor={`receipt-tax-${receipt.id}`}>Tax</label>
                       <Input id={`receipt-tax-${receipt.id}`} type="number" min="0" step="0.01" value={draft.tax} onChange={(event) => updateDraft(receipt, { tax: event.target.value })} />
                     </div>
-                    <div className="flex flex-wrap items-end justify-between gap-3 lg:col-span-5">
-                      <p className="text-sm text-muted-foreground">
-                        Total {formatAmount(Number(draft.amount || 0) + Number(draft.tax || 0))} {draft.currency}
-                        {receipt.total_amount != null && <> · read as {formatAmount(receipt.total_amount)} {receipt.currency_code}</>}
-                      </p>
-                      <Button type="button" onClick={() => void approve(receipt)} disabled={approvingId === receipt.id}>
-                        {approvingId === receipt.id ? "Approving…" : "Approve as expense"}
+                    {kind === "sales_invoice" && (
+                      <div className="space-y-1">
+                        <label className="text-xs font-medium" htmlFor={`receipt-tax-rate-${receipt.id}`}>Tax rate</label>
+                        <select id={`receipt-tax-rate-${receipt.id}`} className="flex h-10 w-full rounded-md border border-input bg-background px-3 text-sm" value={draft.taxRateId} onChange={(event) => updateDraft(receipt, { taxRateId: event.target.value })}>
+                          <option value="none">No tax</option>
+                          {applicableRates.map((rate) => <option key={rate.id} value={rate.id}>{rate.name} ({rate.rate_percentage}%)</option>)}
+                        </select>
+                      </div>
+                    )}
+                    {kind === "receipt" && (
+                      <div className="space-y-1">
+                        <label className="text-xs font-medium" htmlFor={`receipt-tip-${receipt.id}`}>Tip / service charge</label>
+                        <Input id={`receipt-tip-${receipt.id}`} type="number" min="0" step="0.01" value={draft.tip} onChange={(event) => updateDraft(receipt, { tip: event.target.value })} />
+                      </div>
+                    )}
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium" htmlFor={`receipt-amount-${receipt.id}`}>{labels.subtotal}</label>
+                      <Input id={`receipt-amount-${receipt.id}`} value={String(amountBeforeTax(draft))} readOnly />
+                    </div>
+                    <div className="flex flex-wrap items-end justify-between gap-3 lg:col-span-8">
+                      <div className="space-y-2">
+                        {receipt.total_amount != null && (
+                          <p className="text-sm text-muted-foreground">Read as {formatAmount(receipt.total_amount)} {receipt.currency_code}</p>
+                        )}
+                        {totalDiffers(receipt, draft) && (
+                          <div className="space-y-2">
+                            <label className="flex items-center gap-2 text-sm text-amber-700">
+                              <input type="checkbox" checked={draft.acceptTotalDifference} onChange={(event) => updateDraft(receipt, { acceptTotalDifference: event.target.checked })} />
+                              Approve even though the total differs from the document
+                            </label>
+                            {draft.acceptTotalDifference && (
+                              <Input aria-label="Reason for approving a different total" placeholder="Reason, e.g. OCR misread the total; checked against paper" maxLength={200} value={draft.totalOverrideReason} onChange={(event) => updateDraft(receipt, { totalOverrideReason: event.target.value })} />
+                            )}
+                          </div>
+                        )}
+                        {vatRegistered && kind !== "sales_invoice" && (
+                          <label className="flex items-center gap-2 text-sm">
+                            <input type="checkbox" checked={draft.vatRecoverable} onChange={(event) => updateDraft(receipt, { vatRecoverable: event.target.checked })} />
+                            Tax is recoverable input VAT
+                          </label>
+                        )}
+                      </div>
+                      <Button type="button" onClick={() => void approve(receipt)} disabled={approvingId === receipt.id || (totalDiffers(receipt, draft) && (!draft.acceptTotalDifference || !draft.totalOverrideReason.trim()))}>
+                        {approvingId === receipt.id ? "Saving…" : labels.approve}
                       </Button>
                     </div>
                   </div>

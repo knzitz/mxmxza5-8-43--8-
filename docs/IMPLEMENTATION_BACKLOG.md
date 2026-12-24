@@ -90,3 +90,8 @@ Open questions and recommendations:
 Replace user-visible "Worker" wording with "Team" on `/register` and elsewhere. Decide first whether this is copy-only (keeping the internal `worker` role value and routes) or a full role and schema rename with migration.
 
 - Page references: none on the landing page. Affects `client/pages/RegisterPage.tsx` (role cards around lines 599–623) and other user-facing copy.
+
+## 6. Receipt OCR model maintenance
+
+- Replace the primary receipt model `gemini-3.1-flash-lite` in `RECEIPT_MODELS` (`functions/src/index.ts`) before its earliest shutdown date of May 7, 2027. Google recommends `gemini-3.5-flash-lite` as the replacement. Test extraction on sample receipts before switching, since the newer model's default thinking level differs.
+- Remove `temperature: 0` from `extractReceipt` in `functions/src/index.ts`. Gemini 3.8 Flash ignores it, so the setting has no effect. Optional cleanup.

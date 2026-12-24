@@ -3,6 +3,7 @@ import * as express from "express";
 import express__default from "express";
 import cors from "cors";
 import { randomUUID, createHash, randomBytes, timingSafeEqual, createHmac } from "node:crypto";
+import { z } from "zod";
 import { resolveTxt } from "node:dns/promises";
 const handleDemo = (req, res) => {
   const response = {
@@ -34,8 +35,40 @@ const hostnameFromRequest = (request) => {
 const resolveRequestHotelTenant = async (request) => {
   const hostname = hostnameFromRequest(request);
   if (!hostname) throw new Error("Hotel domain is missing");
+  const vercelEnvironment = process.env.VERCEL_ENV;
+  const isVercelPreviewOrProduction = vercelEnvironment === "preview" || vercelEnvironment === "production";
+  const vercelPreviewOrganizationId = isVercelPreviewOrProduction ? process.env.VERCEL_PREVIEW_TENANT_ORGANIZATION_ID : void 0;
   process.env.BUILDER_PREVIEW_TENANT_ORGANIZATION_ID;
   hostname.endsWith(".projects.builder.my") || hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+  const previewOrganizationId = vercelPreviewOrganizationId ?? void 0;
+  if (previewOrganizationId) {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(previewOrganizationId)) {
+      throw new Error("Preview tenant configuration is invalid");
+    }
+    const previewTenants = await readService$3(
+      `hotel_tenant_settings?organization_id=eq.${encodeURIComponent(previewOrganizationId)}&is_active=eq.true&select=organization_id,display_name,logo_url,primary_color,accent_color,contact_phone,contact_email,contact_address,privacy_contact_email,privacy_contact_address,staff_contact_phone,staff_contact_email,staff_contact_address,books_organizations(hotel_classification),created_at&limit=1`
+    );
+    const previewTenant = previewTenants[0];
+    if (!previewTenant) throw new Error("Builder preview hotel is not active");
+    return {
+      organizationId: previewTenant.organization_id,
+      domain: hostname,
+      name: previewTenant.display_name,
+      logoUrl: previewTenant.logo_url,
+      primaryColor: previewTenant.primary_color,
+      accentColor: previewTenant.accent_color,
+      contactPhone: previewTenant.contact_phone,
+      contactEmail: previewTenant.contact_email,
+      contactAddress: previewTenant.contact_address,
+      privacyContactEmail: previewTenant.privacy_contact_email,
+      privacyContactAddress: previewTenant.privacy_contact_address,
+      staffContactPhone: previewTenant.staff_contact_phone,
+      staffContactEmail: previewTenant.staff_contact_email,
+      staffContactAddress: previewTenant.staff_contact_address,
+      hotelClassification: previewTenant.books_organizations?.hotel_classification ?? null,
+      onboardedAt: previewTenant.created_at
+    };
+  }
   const { supabaseUrl } = configuration$3();
   const tenantResponse = await fetch(`${supabaseUrl}/rest/v1/rpc/resolve_hotel_tenant`, {
     method: "POST",
@@ -62,7 +95,8 @@ const resolveRequestHotelTenant = async (request) => {
     staffContactPhone: tenant.staff_contact_phone,
     staffContactEmail: tenant.staff_contact_email,
     staffContactAddress: tenant.staff_contact_address,
-    hotelClassification: tenant.hotel_classification
+    hotelClassification: tenant.hotel_classification,
+    onboardedAt: tenant.onboarded_at
   };
 };
 const setPrivateTenantResponse = (response) => response.setHeader("Cache-Control", "private, no-store");
@@ -410,6 +444,92 @@ const saveHotelContactDetails = async (request, response) => {
   } catch (error) {
     const status = error.status ?? (error instanceof Error && error.message.includes("Authentication") ? 401 : 400);
     response.status(status).json({ error: error instanceof Error ? error.message : "Hotel details could not be saved" });
+  }
+};
+const refundPolicyFields = ["general", "stays", "dining", "spa", "events"];
+const refundKeyTermFields = [
+  ["stayFreeCancelHours", 8760],
+  ["diningFreeCancelHours", 8760],
+  ["spaFreeCancelHours", 8760],
+  ["spaLateChargePercent", 100],
+  ["eventFullRefundDays", 365],
+  ["eventNoRefundHours", 8760],
+  ["refundProcessingWorkingDays", 365]
+];
+const readRefundKeyTermsInput = (value) => {
+  const input = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  return Object.fromEntries(refundKeyTermFields.map(([field, max]) => {
+    const number = input[field];
+    if (number === void 0 || number === null) return [field, null];
+    if (typeof number !== "number" || !Number.isInteger(number) || number < 0 || number > max) {
+      throw hotelOfferError("Refund key terms must be whole numbers within range", 400);
+    }
+    return [field, number];
+  }));
+};
+const readRefundPolicyInput = (value) => {
+  const input = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  return {
+    ...Object.fromEntries(refundPolicyFields.map((field) => {
+      const text = input[field];
+      if (text === void 0 || text === null) return [field, ""];
+      if (typeof text !== "string" || text.length > 4e3) throw hotelOfferError("Refund policy text is too long or invalid", 400);
+      return [field, text.trim()];
+    })),
+    keyTerms: readRefundKeyTermsInput(input.keyTerms)
+  };
+};
+const getPublicRefundPolicy = async (request, response) => {
+  try {
+    const tenant = await resolveRequestHotelTenant(request);
+    const organizationId = encodeURIComponent(tenant.organizationId);
+    const rows = await readService$3(
+      `hotel_tenant_settings?organization_id=eq.${organizationId}&is_active=eq.true&select=refund_policy&limit=1`
+    );
+    setPrivateTenantResponse(response);
+    response.json({ policy: readRefundPolicyInput(rows[0]?.refund_policy) });
+  } catch (error) {
+    response.status(404).json({ error: error instanceof Error ? error.message : "Refund policy could not be loaded" });
+  }
+};
+const getRefundPolicyForManagement = async (request, response) => {
+  try {
+    const tenant = await requireHotelManager$1(request);
+    const organizationId = encodeURIComponent(tenant.organizationId);
+    const rows = await readService$3(
+      `hotel_tenant_settings?organization_id=eq.${organizationId}&is_active=eq.true&select=refund_policy&limit=1`
+    );
+    setPrivateTenantResponse(response);
+    response.json({ policy: readRefundPolicyInput(rows[0]?.refund_policy) });
+  } catch (error) {
+    const status = error.status ?? (error instanceof Error && error.message.includes("Authentication") ? 401 : 503);
+    response.status(status).json({ error: error instanceof Error ? error.message : "Refund policy could not be loaded" });
+  }
+};
+const saveRefundPolicy = async (request, response) => {
+  try {
+    const tenant = await requireHotelManager$1(request);
+    const policy = readRefundPolicyInput(request.body);
+    if (Object.values(policy.keyTerms).some((term) => term === null)) {
+      throw hotelOfferError("Fill in every key term before saving", 400);
+    }
+    const { supabaseUrl } = configuration$3();
+    const updateResponse = await fetch(
+      `${supabaseUrl}/rest/v1/hotel_tenant_settings?organization_id=eq.${encodeURIComponent(tenant.organizationId)}&select=organization_id`,
+      {
+        method: "PATCH",
+        headers: { ...serviceHeaders$3(true), Prefer: "return=representation" },
+        body: JSON.stringify({ refund_policy: policy, updated_at: (/* @__PURE__ */ new Date()).toISOString() }),
+        signal: AbortSignal.timeout(1e4)
+      }
+    );
+    const rows = await updateResponse.json().catch(() => null);
+    if (!updateResponse.ok || !rows?.length) throw hotelOfferError("Refund policy could not be saved", 503);
+    setPrivateTenantResponse(response);
+    response.json({ ok: true });
+  } catch (error) {
+    const status = error.status ?? (error instanceof Error && error.message.includes("Authentication") ? 401 : 400);
+    response.status(status).json({ error: error instanceof Error ? error.message : "Refund policy could not be saved" });
   }
 };
 const getHotelRewards = async (request, response) => {
@@ -846,7 +966,7 @@ const getFlutterwaveReturnUrl = (domain) => {
   parsedUrl.hostname = domain;
   return parsedUrl.toString();
 };
-const getConfiguration$3 = () => {
+const getConfiguration$4 = () => {
   const secretKey = process.env.FLUTTERWAVE_SECRET_KEY;
   const secretHash = process.env.FLUTTERWAVE_SECRET_HASH;
   const supabaseUrl = process.env.VITE_SUPABASE_URL;
@@ -869,7 +989,7 @@ const getAuthenticatedOrder = async (orderId, authorization) => {
   if (!authorization?.startsWith("Bearer ")) {
     throw new Error("Missing authenticated session");
   }
-  const { supabaseUrl, supabaseAnonKey } = getConfiguration$3();
+  const { supabaseUrl, supabaseAnonKey } = getConfiguration$4();
   const response = await fetch(
     `${supabaseUrl}/rest/v1/menu_orders?id=eq.${encodeURIComponent(orderId)}&select=*`,
     {
@@ -885,7 +1005,7 @@ const getAuthenticatedOrder = async (orderId, authorization) => {
   return order;
 };
 const getPaymentAttempt = async (txRef) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$4();
   const response = await fetch(
     `${supabaseUrl}/rest/v1/menu_payment_attempts?tx_ref=eq.${encodeURIComponent(txRef)}&select=id,order_id,tx_ref,transaction_id,amount,currency,status`,
     { headers: { apikey: supabaseAnonKey, Authorization: `Bearer ${supabaseServiceRoleKey}` } }
@@ -896,7 +1016,7 @@ const getPaymentAttempt = async (txRef) => {
   return attempt;
 };
 const getOrderByIdAsService = async (orderId) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$4();
   const response = await fetch(
     `${supabaseUrl}/rest/v1/menu_orders?id=eq.${encodeURIComponent(orderId)}&select=*`,
     { headers: { apikey: supabaseAnonKey, Authorization: `Bearer ${supabaseServiceRoleKey}` } }
@@ -911,7 +1031,7 @@ const getOrderByPaymentReference = async (paymentReference) => {
   return getOrderByIdAsService(attempt.order_id);
 };
 const updatePaymentAttemptAsService = async (txRef, values) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$4();
   const response = await fetch(
     `${supabaseUrl}/rest/v1/menu_payment_attempts?tx_ref=eq.${encodeURIComponent(txRef)}`,
     {
@@ -932,7 +1052,7 @@ const updatePaymentAttemptAsService = async (txRef, values) => {
   }
 };
 const updatePendingOrderAsService = async (orderId, values, txRef) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$4();
   const response = await fetch(
     `${supabaseUrl}/rest/v1/menu_orders?id=eq.${encodeURIComponent(orderId)}&payment_status=eq.pending&payment_reference=eq.${encodeURIComponent(txRef)}`,
     {
@@ -949,7 +1069,7 @@ const updatePendingOrderAsService = async (orderId, values, txRef) => {
   if (!response.ok) throw new Error("Unable to update payment order");
 };
 const confirmMenuPaymentAsService = async (orderId, txRef, transactionId) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$4();
   const response = await fetch(`${supabaseUrl}/rest/v1/rpc/confirm_menu_flutterwave_payment`, {
     method: "POST",
     headers: {
@@ -979,7 +1099,7 @@ const getPaymentOptions = (paymentMethod, currency) => {
   return "mobilemoneyuganda";
 };
 const verifyTransaction$2 = async (transactionId) => {
-  const { secretKey } = getConfiguration$3();
+  const { secretKey } = getConfiguration$4();
   const response = await fetch(
     `${flutterwaveBaseUrl$2}/transactions/${encodeURIComponent(transactionId)}/verify`,
     { headers: { Authorization: `Bearer ${secretKey}` } }
@@ -995,7 +1115,7 @@ const confirmPayment = async (transaction, transactionReference, order) => {
   if (metadataOrderId !== order.id) {
     throw new Error("Payment metadata does not match the order");
   }
-  const { defaultCurrency } = getConfiguration$3();
+  const { defaultCurrency } = getConfiguration$4();
   const currency = String(order.currency || defaultCurrency).toUpperCase();
   if (transaction.status !== "successful" || transaction.tx_ref !== transactionReference || Number(transaction.amount) !== Number(order.total_amount) || transaction.currency !== currency) {
     throw new Error("Payment verification data does not match the order");
@@ -1020,7 +1140,7 @@ const confirmPayment = async (transaction, transactionReference, order) => {
   };
 };
 const createMenuPaymentAttempt = async (order, txRef) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$4();
   const response = await fetch(`${supabaseUrl}/rest/v1/rpc/create_menu_payment_attempt`, {
     method: "POST",
     headers: {
@@ -1054,7 +1174,7 @@ const prepareFlutterwaveHostedSession = async ({ orderId }, tenantOrganizationId
     if (!order.email?.trim()) {
       throw new FlutterwaveRequestError("An email address is required for online payment.", 400);
     }
-    const { secretKey } = getConfiguration$3();
+    const { secretKey } = getConfiguration$4();
     let attempt = await createMenuPaymentAttempt(order, `sheraton-${order.order_number}-${crypto.randomUUID()}`);
     if (attempt.attempt_status === "redirected") {
       const existingAttempt = await getPaymentAttempt(attempt.attempt_tx_ref);
@@ -1188,7 +1308,7 @@ const verifyFlutterwavePayment = async (req, res) => {
 };
 const handleFlutterwaveWebhook = async (req, res) => {
   const signature = req.headers["verif-hash"];
-  const { secretHash } = getConfiguration$3();
+  const { secretHash } = getConfiguration$4();
   if (!signature || signature !== secretHash) {
     return res.status(401).end();
   }
@@ -1217,7 +1337,7 @@ class SpecialEventPaymentError extends Error {
     this.status = status;
   }
 }
-const getConfiguration$2 = () => {
+const getConfiguration$3 = () => {
   const secretKey = process.env.FLUTTERWAVE_SECRET_KEY;
   const secretHash = process.env.FLUTTERWAVE_SECRET_HASH;
   const supabaseUrl = process.env.VITE_SUPABASE_URL;
@@ -1230,7 +1350,7 @@ const getConfiguration$2 = () => {
 };
 const getAuthenticatedEventUserId = async (authorization) => {
   if (!authorization?.startsWith("Bearer ")) throw new SpecialEventPaymentError("Missing authenticated session", 401);
-  const { supabaseUrl, supabaseAnonKey } = getConfiguration$2();
+  const { supabaseUrl, supabaseAnonKey } = getConfiguration$3();
   const response = await fetch(`${supabaseUrl}/auth/v1/user`, {
     headers: { apikey: supabaseAnonKey, Authorization: authorization },
     signal: AbortSignal.timeout(1e4)
@@ -1241,7 +1361,7 @@ const getAuthenticatedEventUserId = async (authorization) => {
   return user.id;
 };
 const callTenantEventRpc = async (name, args) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$2();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
   const response = await fetch(`${supabaseUrl}/rest/v1/rpc/${name}`, {
     method: "POST",
     headers: { ...restHeaders(supabaseServiceRoleKey, supabaseAnonKey, true), Prefer: "return=representation" },
@@ -1276,7 +1396,7 @@ const restHeaders = (token, anonKey, json = false) => ({
 });
 const getBooking$1 = async (bookingId, authorization) => {
   if (!authorization?.startsWith("Bearer ")) throw new SpecialEventPaymentError("Missing authenticated session", 401);
-  const { supabaseUrl, supabaseAnonKey } = getConfiguration$2();
+  const { supabaseUrl, supabaseAnonKey } = getConfiguration$3();
   const response = await fetch(`${supabaseUrl}/rest/v1/special_event_bookings?id=eq.${encodeURIComponent(bookingId)}&select=*`, {
     headers: restHeaders(authorization.slice("Bearer ".length), supabaseAnonKey)
   });
@@ -1286,7 +1406,7 @@ const getBooking$1 = async (bookingId, authorization) => {
   return booking;
 };
 const getBookingAsService = async (bookingId) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$2();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
   const response = await fetch(`${supabaseUrl}/rest/v1/special_event_bookings?id=eq.${encodeURIComponent(bookingId)}&select=*`, {
     headers: restHeaders(supabaseServiceRoleKey, supabaseAnonKey)
   });
@@ -1296,7 +1416,7 @@ const getBookingAsService = async (bookingId) => {
   return booking;
 };
 const getPaymentAttemptAsService = async (txRef) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$2();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
   const response = await fetch(`${supabaseUrl}/rest/v1/special_event_payment_attempts?tx_ref=eq.${encodeURIComponent(txRef)}&select=id,booking_id,tx_ref,transaction_id,amount,currency,status`, {
     headers: restHeaders(supabaseServiceRoleKey, supabaseAnonKey)
   });
@@ -1306,7 +1426,7 @@ const getPaymentAttemptAsService = async (txRef) => {
   return attempt;
 };
 const getActivePaymentAttempt = async (bookingId) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$2();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
   const response = await fetch(
     `${supabaseUrl}/rest/v1/special_event_payment_attempts?booking_id=eq.${encodeURIComponent(bookingId)}&status=in.(initiated,redirected,verified)&select=id,booking_id,tx_ref,transaction_id,amount,currency,status,payment_url,created_at&order=created_at.desc&limit=1`,
     { headers: restHeaders(supabaseServiceRoleKey, supabaseAnonKey) }
@@ -1316,7 +1436,7 @@ const getActivePaymentAttempt = async (bookingId) => {
   return attempt || null;
 };
 const createPaymentAttempt = async (values) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$2();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
   const response = await fetch(`${supabaseUrl}/rest/v1/special_event_payment_attempts`, {
     method: "POST",
     headers: { ...restHeaders(supabaseServiceRoleKey, supabaseAnonKey, true), Prefer: "return=minimal" },
@@ -1325,7 +1445,7 @@ const createPaymentAttempt = async (values) => {
   if (!response.ok) throw new Error("Unable to create event payment attempt");
 };
 const updatePaymentAttempt = async (txRef, values) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$2();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
   const response = await fetch(`${supabaseUrl}/rest/v1/special_event_payment_attempts?tx_ref=eq.${encodeURIComponent(txRef)}`, {
     method: "PATCH",
     headers: { ...restHeaders(supabaseServiceRoleKey, supabaseAnonKey, true), Prefer: "return=minimal" },
@@ -1334,7 +1454,7 @@ const updatePaymentAttempt = async (txRef, values) => {
   if (!response.ok) throw new Error("Unable to update event payment attempt");
 };
 const verifyTransaction$1 = async (transactionId) => {
-  const { secretKey } = getConfiguration$2();
+  const { secretKey } = getConfiguration$3();
   const response = await fetch(`${flutterwaveBaseUrl$1}/transactions/${encodeURIComponent(transactionId)}/verify`, {
     headers: { Authorization: `Bearer ${secretKey}` }
   });
@@ -1343,7 +1463,7 @@ const verifyTransaction$1 = async (transactionId) => {
   return payload.data;
 };
 const confirmBookingAsService = async (bookingId, transactionId) => {
-  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$2();
+  const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getConfiguration$3();
   const response = await fetch(`${supabaseUrl}/rest/v1/rpc/confirm_special_event_payment`, {
     method: "POST",
     headers: { ...restHeaders(supabaseServiceRoleKey, supabaseAnonKey, true), Prefer: "return=representation" },
@@ -1428,7 +1548,7 @@ const prepareSpecialEventPayment = async (req, res) => {
     if (booking.status !== "pending" || booking.payment_status !== "pending") throw new SpecialEventPaymentError("This event booking is no longer pending", 409);
     if (booking.expires_at && new Date(booking.expires_at).getTime() <= Date.now()) throw new SpecialEventPaymentError("This ticket hold has expired. Start a new booking.", 409);
     if (Number(booking.total_amount) <= 0) throw new SpecialEventPaymentError("This booking does not require online payment", 400);
-    const { secretKey } = getConfiguration$2();
+    const { secretKey } = getConfiguration$3();
     const activeAttempt = await getActivePaymentAttempt(booking.id);
     if (activeAttempt?.status === "redirected" && activeAttempt.payment_url) {
       return res.json({ paymentUrl: activeAttempt.payment_url, txRef: activeAttempt.tx_ref, bookingId: booking.id });
@@ -1520,7 +1640,7 @@ const cancelSpecialEventPayment = async (req, res) => {
   }
 };
 const handleSpecialEventWebhook = async (req, res) => {
-  const { secretHash } = getConfiguration$2();
+  const { secretHash } = getConfiguration$3();
   if (!secretHash) {
     console.error("Special event webhook secret is not configured");
     return res.status(503).end();
@@ -2330,7 +2450,7 @@ const getExchangeRates = async (_request, response) => {
     response.status(503).json({ error: "Exchange rates are temporarily unavailable" });
   }
 };
-const getConfiguration$1 = () => {
+const getConfiguration$2 = () => {
   const supabaseUrl = process.env.VITE_SUPABASE_URL;
   const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -2341,7 +2461,7 @@ const getConfiguration$1 = () => {
 };
 const getAuthenticatedUserId$1 = async (authorization) => {
   if (!authorization?.startsWith("Bearer ")) return null;
-  const { supabaseUrl, supabaseAnonKey } = getConfiguration$1();
+  const { supabaseUrl, supabaseAnonKey } = getConfiguration$2();
   const response = await fetch(`${supabaseUrl}/auth/v1/user`, {
     headers: { apikey: supabaseAnonKey, Authorization: authorization },
     signal: AbortSignal.timeout(1e4)
@@ -2368,7 +2488,7 @@ const createMenuOrder = async (request, response) => {
       return response.status(400).json({ error: "Tip amount is invalid." });
     }
     const tenant = await resolveRequestHotelTenant(request);
-    const { supabaseUrl, supabaseAnonKey, serviceRoleKey } = getConfiguration$1();
+    const { supabaseUrl, supabaseAnonKey, serviceRoleKey } = getConfiguration$2();
     const rpcResponse = await fetch(`${supabaseUrl}/rest/v1/rpc/create_menu_order_for_tenant`, {
       method: "POST",
       headers: {
@@ -2405,7 +2525,7 @@ const createMenuOrder = async (request, response) => {
     });
   }
 };
-const getConfiguration = () => {
+const getConfiguration$1 = () => {
   const supabaseUrl = process.env.VITE_SUPABASE_URL;
   const supabaseAnonKey = process.env.VITE_SUPABASE_ANON_KEY;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -2422,7 +2542,7 @@ const submitHotelNewsletter = async (request, response) => {
     if (body.operation === "unsubscribe" && typeof body.token !== "string") {
       return response.status(400).json({ error: "Unsubscribe link is invalid" });
     }
-    const { serviceRoleKey } = getConfiguration();
+    const { serviceRoleKey } = getConfiguration$1();
     const origin = new URL(request.get("origin") || `https://${request.hostname}`);
     const originTenant = await resolveRequestHotelTenant({ hostname: origin.hostname, headers: request.headers });
     if (originTenant.organizationId !== tenant.organizationId) {
@@ -2446,6 +2566,66 @@ const submitHotelNewsletter = async (request, response) => {
     return response.json(resultBody);
   } catch (error) {
     return response.status(503).json({ error: error instanceof Error ? error.message : "Newsletter service is temporarily unavailable" });
+  }
+};
+const inquirySchema = z.object({
+  fullName: z.string().trim().min(1).max(120),
+  email: z.string().trim().email().max(254),
+  hotelName: z.string().trim().min(1).max(160),
+  focus: z.enum([
+    "Team workflows and follow-through",
+    "Financial record organization",
+    "Guest-service digital journeys",
+    "I am still exploring"
+  ]),
+  message: z.string().trim().max(2e3).optional().default(""),
+  website: z.string().max(500).optional().default("")
+});
+const getConfiguration = () => {
+  const supabaseUrl = process.env.VITE_SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !serviceRoleKey) throw new Error("Consultancy enquiry storage is not configured");
+  return { supabaseUrl: supabaseUrl.replace(/\/$/, ""), serviceRoleKey };
+};
+const submitConsultancyInquiry = async (request, response) => {
+  response.setHeader("Cache-Control", "private, no-store");
+  const originHeader = request.get("origin");
+  const hostHeader = request.get("host");
+  try {
+    if (!originHeader || !hostHeader) return response.status(403).json({ error: "This enquiry could not be submitted from this site." });
+    const origin = new URL(originHeader);
+    if (!["http:", "https:"].includes(origin.protocol) || origin.host.toLowerCase() !== hostHeader.toLowerCase()) {
+      return response.status(403).json({ error: "This enquiry could not be submitted from this site." });
+    }
+  } catch {
+    return response.status(403).json({ error: "This enquiry could not be submitted from this site." });
+  }
+  const parsed = inquirySchema.safeParse(request.body);
+  if (!parsed.success) return response.status(400).json({ error: "Check the required fields and try again." });
+  if (parsed.data.website) return response.status(202).json({ ok: true });
+  try {
+    const { supabaseUrl, serviceRoleKey } = getConfiguration();
+    const result = await fetch(`${supabaseUrl}/rest/v1/consultancy_inquiries`, {
+      method: "POST",
+      headers: {
+        apikey: serviceRoleKey,
+        Authorization: `Bearer ${serviceRoleKey}`,
+        "content-type": "application/json",
+        Prefer: "return=minimal"
+      },
+      body: JSON.stringify({
+        full_name: parsed.data.fullName,
+        email: parsed.data.email,
+        hotel_name: parsed.data.hotelName,
+        focus_area: parsed.data.focus,
+        message: parsed.data.message || null
+      }),
+      signal: AbortSignal.timeout(1e4)
+    });
+    if (!result.ok) throw new Error("Unable to store consultancy enquiry");
+    return response.status(201).json({ ok: true });
+  } catch {
+    return response.status(503).json({ error: "We could not submit your request right now. Please try again later." });
   }
 };
 const configuration = () => {
@@ -2727,12 +2907,16 @@ function createServer() {
   app2.post("/api/platform/hotels/activate", activatePlatformHotel);
   app2.get("/api/hotel-tenant", getHotelTenant);
   app2.post("/api/hotel-details/manage", saveHotelContactDetails);
+  app2.get("/api/hotel-refund-policy", getPublicRefundPolicy);
+  app2.get("/api/hotel-refund-policy/manage", getRefundPolicyForManagement);
+  app2.post("/api/hotel-refund-policy/manage", saveRefundPolicy);
   app2.get("/api/hotel-rewards", getHotelRewards);
   app2.post("/api/hotel-rewards/enrollment", updateHotelRewardsEnrollment);
   app2.post("/api/hotel-complaints", submitHotelComplaint);
   app2.get("/api/hotel-booking-data", getPublicHotelBookingData);
   app2.get("/api/hotel-offers", getPublicHotelOffers);
   app2.post("/api/hotel-newsletter", submitHotelNewsletter);
+  app2.post("/api/consultancy-inquiries", submitConsultancyInquiry);
   app2.get("/api/hotel-spa/services", getHotelSpaServices);
   app2.get("/api/hotel-spa/availability", getHotelSpaAvailability);
   app2.get("/api/hotel-spa/manage", getHotelSpaServicesForManagement);

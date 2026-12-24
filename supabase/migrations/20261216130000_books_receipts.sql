@@ -29,9 +29,17 @@ create index if not exists books_receipts_org_idx on public.books_receipts (orga
 
 alter table public.books_receipts enable row level security;
 drop policy if exists books_receipts_member on public.books_receipts;
-create policy books_receipts_member on public.books_receipts for all
-  using (organization_id in (select public.user_books_organization_ids()))
-  with check (organization_id in (select public.user_books_organization_ids()));
+drop policy if exists books_receipts_member_select on public.books_receipts;
+create policy books_receipts_member_select on public.books_receipts for select
+  using (organization_id in (select public.user_books_organization_ids()));
+
+drop policy if exists books_receipts_member_insert on public.books_receipts;
+create policy books_receipts_member_insert on public.books_receipts for insert
+  with check (
+    organization_id in (select public.user_books_organization_ids())
+    and uploaded_by = auth.uid()
+    and status = 'pending'
+  );
 
 create or replace function public.touch_books_receipt_status()
 returns trigger

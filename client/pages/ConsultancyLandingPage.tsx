@@ -166,9 +166,9 @@ const ConsultancyLandingPage = () => {
                 <p className="text-center text-base text-[#8ff0c6] sm:text-left">14-day free trial. No credit card required.</p>
               </div>
               <div className="mt-10 flex flex-col gap-3 border-t border-white/15 pt-6 text-xs uppercase tracking-[0.12em] text-white/55">
-                <span className="flex items-center gap-2"><Check className="h-4 w-4 text-[#e8b76b]" />Guest experience and operations</span>
-                <span className="flex items-center gap-2"><Check className="h-4 w-4 text-[#e8b76b]" />Strategy shaped around your hotel</span>
-                <span className="flex items-center gap-2"><Check className="h-4 w-4 text-[#e8b76b]" />Practical workflows and follow-through</span>
+                <span className="flex items-center gap-2"><Check className="h-4 w-4 text-[#e8b76b]" />Better team connectivity for your existing workflow</span>
+                <span className="flex items-center gap-2"><Check className="h-4 w-4 text-[#e8b76b]" />You own your data. Always encrypted, never shared</span>
+                <span className="flex items-center gap-2"><Check className="h-4 w-4 text-[#e8b76b]" />Enterprise-grade security</span>
               </div>
             </div>
 
