@@ -79,7 +79,7 @@ const PaymentRate = ({ payment, exchange }: { payment: WorkerTaskPayment; exchan
 type CurrencyTotals = { currency_code: string; invoice_total: number; income: number; expenses: number; net_result: number; tax_total: number; receivables: number; assets: number; liabilities: number; equity: number };
 
 type SupabaseErrorLike = { code?: string | null; message?: string | null; details?: string | null; hint?: string | null };
-type BooksOperation = "books.load" | "books.contact.save" | "books.invoice.save" | "books.expense.save" | "books.expense.taxTreatment.save" | "books.tax.profile.save" | "books.tax.vat.save" | "books.tax.income.save" | "books.vatRegistration.save" | "books.fx.conversion.save";
+type BooksOperation = "books.load" | "books.contact.save" | "books.invoice.save" | "books.expense.save" | "books.expense.taxTreatment.save" | "books.expense.payment.save" | "books.tax.profile.save" | "books.tax.vat.save" | "books.tax.income.save" | "books.vatRegistration.save" | "books.fx.conversion.save";
 
 const newCorrelationId = () => {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -681,6 +681,23 @@ const BooksPage = () => {
       return;
     }
     setExpenses((current) => current.map((item) => item.id === expense.id ? { ...item, tax_treatment: taxTreatment } : item));
+  };
+
+  const markBillPaid = async (expense: Expense) => {
+    if (!organizationId) return;
+    const operation: BooksOperation = "books.expense.payment.save";
+    const correlationId = newCorrelationId();
+    const { error } = await supabase.rpc("record_books_expense_payment", {
+      p_expense_id: expense.id,
+      p_payment_date: localDateTimeInZone(new Date(), browserTimezone).slice(0, 10),
+    });
+    if (error) {
+      reportBooksError(operation, correlationId, organizationId, expense.id, error);
+      toast(operationToast("Could not record bill payment", correlationId));
+      return;
+    }
+    toast({ title: "Bill payment recorded" });
+    await loadBooks();
   };
 
   const fxFromAmount = Number(fxConversionForm.from_amount);
