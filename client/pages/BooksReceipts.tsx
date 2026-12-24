@@ -41,13 +41,17 @@ const sha256Hex = async (file: File) => {
 
 const formatAmount = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 });
 
+const todayLocal = () => new Date().toLocaleDateString("en-CA");
+
+const dateNotOnReceipt = (receipt: Receipt) => !(receipt.receipt_date && receipt.receipt_date <= todayLocal());
+
 const defaultDraft = (receipt: Receipt, baseCurrency: string): ReviewDraft => {
   const tax = receipt.tax_amount ?? 0;
   const tip = receipt.tip_amount ?? 0;
   const net = receipt.subtotal_amount ?? (receipt.total_amount != null ? receipt.total_amount - tax - tip : null);
   return {
     description: receipt.vendor ?? receipt.file_name,
-    expenseDate: receipt.receipt_date ?? "",
+    expenseDate: dateNotOnReceipt(receipt) ? todayLocal() : receipt.receipt_date ?? todayLocal(),
     currency: receipt.currency_code ?? baseCurrency,
     amount: net != null ? String(net) : "",
     tip: receipt.tip_amount != null ? String(receipt.tip_amount) : "",
@@ -181,6 +185,8 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
       p_amount: amount + tip,
       p_tax_amount: tax,
       p_vat_recoverable: vatRegistered && draft.vatRecoverable,
+      p_total_override: draft.acceptTotalDifference && totalDiffers(receipt, draft),
+      p_date_not_on_receipt: dateNotOnReceipt(receipt),
     });
     setApprovingId(null);
     if (error) {
@@ -247,6 +253,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
                     <div className="space-y-1">
                       <label className="text-xs font-medium" htmlFor={`receipt-date-${receipt.id}`}>Date</label>
                       <Input id={`receipt-date-${receipt.id}`} type="date" value={draft.expenseDate} onChange={(event) => updateDraft(receipt, { expenseDate: event.target.value })} />
+                      {dateNotOnReceipt(receipt) && <p className="text-xs text-amber-700">Date not on receipt</p>}
                     </div>
                     <div className="space-y-1">
                       <label className="text-xs font-medium" htmlFor={`receipt-currency-${receipt.id}`}>Currency</label>
