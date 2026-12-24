@@ -32,7 +32,7 @@ type Receipt = {
   created_at: string;
 };
 
-type ReviewDraft = { description: string; expenseDate: string; currency: string; amount: string; tip: string; tax: string; vatRecoverable: boolean; acceptTotalDifference: boolean };
+type ReviewDraft = { description: string; expenseDate: string; currency: string; total: string; tip: string; tax: string; vatRecoverable: boolean; acceptTotalDifference: boolean; totalOverrideReason: string };
 
 const sha256Hex = async (file: File) => {
   const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
@@ -45,26 +45,29 @@ const todayLocal = () => new Date().toLocaleDateString("en-CA");
 
 const dateNotOnReceipt = (receipt: Receipt) => !(receipt.receipt_date && receipt.receipt_date <= todayLocal());
 
+const roundCents = (value: number) => Math.round(value * 100) / 100;
+
 const defaultDraft = (receipt: Receipt, baseCurrency: string): ReviewDraft => {
   const tax = receipt.tax_amount ?? 0;
   const tip = receipt.tip_amount ?? 0;
-  const net = receipt.subtotal_amount ?? (receipt.total_amount != null ? receipt.total_amount - tax - tip : null);
+  const total = receipt.total_amount ?? (receipt.subtotal_amount != null ? receipt.subtotal_amount + tax + tip : null);
   return {
     description: receipt.vendor ?? receipt.file_name,
     expenseDate: dateNotOnReceipt(receipt) ? todayLocal() : receipt.receipt_date ?? todayLocal(),
     currency: receipt.currency_code ?? baseCurrency,
-    amount: net != null ? String(net) : "",
+    total: total != null ? String(total) : "",
     tip: receipt.tip_amount != null ? String(receipt.tip_amount) : "",
     tax: receipt.tax_amount != null ? String(receipt.tax_amount) : "",
     vatRecoverable: tax > 0,
     acceptTotalDifference: false,
+    totalOverrideReason: "",
   };
 };
 
-const enteredTotal = (draft: ReviewDraft) => Number(draft.amount || 0) + Number(draft.tip || 0) + Number(draft.tax || 0);
+const amountBeforeTax = (draft: ReviewDraft) => roundCents(Number(draft.total || 0) - Number(draft.tax || 0) - Number(draft.tip || 0));
 
 const totalDiffers = (receipt: Receipt, draft: ReviewDraft) =>
-  receipt.total_amount != null && Math.abs(enteredTotal(draft) - receipt.total_amount) > Math.max(1, receipt.total_amount * 0.005);
+  receipt.total_amount != null && Math.abs(Number(draft.total || 0) - receipt.total_amount) > Math.max(1, receipt.total_amount * 0.005);
 
 const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved }: { organizationId: string; baseCurrency: string; vatRegistered: boolean; onApproved: () => Promise<void> }) => {
   const { toast } = useToast();
@@ -168,7 +171,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
 
   const approve = async (receipt: Receipt) => {
     const draft = draftFor(receipt);
-    const amount = Number(draft.amount);
+    const amount = amountBeforeTax(draft);
     const tip = Number(draft.tip || 0);
     const tax = Number(draft.tax || 0);
     if (!draft.description.trim() || !draft.expenseDate || !(amount > 0) || !(tip >= 0) || !(tax >= 0)) {
@@ -176,16 +179,18 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
       return;
     }
 
+    const overrideTotal = draft.acceptTotalDifference && totalDiffers(receipt, draft);
     setApprovingId(receipt.id);
     const { error } = await supabase.rpc("approve_books_receipt", {
       p_receipt_id: receipt.id,
       p_description: draft.description.trim(),
       p_expense_date: draft.expenseDate,
       p_currency_code: draft.currency,
-      p_amount: amount + tip,
+      p_amount: roundCents(amount + tip),
       p_tax_amount: tax,
       p_vat_recoverable: vatRegistered && draft.vatRecoverable,
-      p_total_override: draft.acceptTotalDifference && totalDiffers(receipt, draft),
+      p_total_override: overrideTotal,
+      p_total_override_reason: overrideTotal ? draft.totalOverrideReason.trim() : null,
       p_date_not_on_receipt: dateNotOnReceipt(receipt),
     });
     setApprovingId(null);
@@ -245,7 +250,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
                 {receipt.validation_notes && isReady && <p className="text-sm text-amber-700">{receipt.validation_notes}</p>}
 
                 {isReady && (
-                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
+                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-8">
                     <div className="space-y-1 lg:col-span-2">
                       <label className="text-xs font-medium" htmlFor={`receipt-description-${receipt.id}`}>Vendor / description</label>
                       <Input id={`receipt-description-${receipt.id}`} value={draft.description} onChange={(event) => updateDraft(receipt, { description: event.target.value })} />
@@ -262,28 +267,36 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
                       </select>
                     </div>
                     <div className="space-y-1">
-                      <label className="text-xs font-medium" htmlFor={`receipt-amount-${receipt.id}`}>Amount before tax</label>
-                      <Input id={`receipt-amount-${receipt.id}`} type="number" min="0" step="0.01" value={draft.amount} onChange={(event) => updateDraft(receipt, { amount: event.target.value })} />
+                      <label className="text-xs font-medium" htmlFor={`receipt-total-${receipt.id}`}>Total on receipt</label>
+                      <Input id={`receipt-total-${receipt.id}`} type="number" min="0" step="0.01" value={draft.total} onChange={(event) => updateDraft(receipt, { total: event.target.value })} />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-xs font-medium" htmlFor={`receipt-tax-${receipt.id}`}>Tax</label>
+                      <Input id={`receipt-tax-${receipt.id}`} type="number" min="0" step="0.01" value={draft.tax} onChange={(event) => updateDraft(receipt, { tax: event.target.value })} />
                     </div>
                     <div className="space-y-1">
                       <label className="text-xs font-medium" htmlFor={`receipt-tip-${receipt.id}`}>Tip / service charge</label>
                       <Input id={`receipt-tip-${receipt.id}`} type="number" min="0" step="0.01" value={draft.tip} onChange={(event) => updateDraft(receipt, { tip: event.target.value })} />
                     </div>
                     <div className="space-y-1">
-                      <label className="text-xs font-medium" htmlFor={`receipt-tax-${receipt.id}`}>Tax</label>
-                      <Input id={`receipt-tax-${receipt.id}`} type="number" min="0" step="0.01" value={draft.tax} onChange={(event) => updateDraft(receipt, { tax: event.target.value })} />
+                      <label className="text-xs font-medium" htmlFor={`receipt-amount-${receipt.id}`}>Amount before tax (calculated)</label>
+                      <Input id={`receipt-amount-${receipt.id}`} value={String(amountBeforeTax(draft))} readOnly />
                     </div>
-                    <div className="flex flex-wrap items-end justify-between gap-3 lg:col-span-6">
+                    <div className="flex flex-wrap items-end justify-between gap-3 lg:col-span-8">
                       <div className="space-y-2">
-                        <p className="text-sm text-muted-foreground">
-                          Total {formatAmount(enteredTotal(draft))} {draft.currency}
-                          {receipt.total_amount != null && <> · read as {formatAmount(receipt.total_amount)} {receipt.currency_code}</>}
-                        </p>
+                        {receipt.total_amount != null && (
+                          <p className="text-sm text-muted-foreground">Read as {formatAmount(receipt.total_amount)} {receipt.currency_code}</p>
+                        )}
                         {totalDiffers(receipt, draft) && (
-                          <label className="flex items-center gap-2 text-sm text-amber-700">
-                            <input type="checkbox" checked={draft.acceptTotalDifference} onChange={(event) => updateDraft(receipt, { acceptTotalDifference: event.target.checked })} />
-                            Approve even though the total differs from the receipt
-                          </label>
+                          <div className="space-y-2">
+                            <label className="flex items-center gap-2 text-sm text-amber-700">
+                              <input type="checkbox" checked={draft.acceptTotalDifference} onChange={(event) => updateDraft(receipt, { acceptTotalDifference: event.target.checked })} />
+                              Approve even though the total differs from the receipt
+                            </label>
+                            {draft.acceptTotalDifference && (
+                              <Input aria-label="Reason for approving a different total" placeholder="Reason, e.g. OCR misread the total; checked against paper" maxLength={200} value={draft.totalOverrideReason} onChange={(event) => updateDraft(receipt, { totalOverrideReason: event.target.value })} />
+                            )}
+                          </div>
                         )}
                         {vatRegistered && (
                           <label className="flex items-center gap-2 text-sm">
@@ -292,7 +305,7 @@ const BooksReceipts = ({ organizationId, baseCurrency, vatRegistered, onApproved
                           </label>
                         )}
                       </div>
-                      <Button type="button" onClick={() => void approve(receipt)} disabled={approvingId === receipt.id || (totalDiffers(receipt, draft) && !draft.acceptTotalDifference)}>
+                      <Button type="button" onClick={() => void approve(receipt)} disabled={approvingId === receipt.id || (totalDiffers(receipt, draft) && (!draft.acceptTotalDifference || !draft.totalOverrideReason.trim()))}>
                         {approvingId === receipt.id ? "Approving…" : "Approve as expense"}
                       </Button>
                     </div>
