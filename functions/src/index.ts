@@ -530,24 +530,33 @@ export const importBankCSV = onRequest({ region: "us-central1", timeoutSeconds: 
 const receiptSecrets = [...runtimeSecrets, "GEMINI_API_KEY"];
 const RECEIPT_MODELS = { primary: "gemini-3.1-flash-lite", fallback: "gemini-3.8-flash" };
 const SUPPORTED_RECEIPT_CURRENCIES = ["UGX", "USD", "EUR", "GBP", "KES", "TZS", "RWF"];
-const RECEIPT_PROMPT = "Read this receipt. Return the vendor name, the receipt date as YYYY-MM-DD, the ISO 4217 currency code, the subtotal before tax, the tax amount, the tip or service charge, and the final total. Use plain numbers without thousands separators. Use null for any value not clearly printed. Do not guess.";
+type DocumentKind = "receipt" | "supplier_invoice" | "sales_invoice";
+const DOCUMENT_PROMPTS: Record<DocumentKind, string> = {
+  receipt: `Read this receipt. Return the vendor name, the receipt date as YYYY-MM-DD, the ISO 4217 currency code, the subtotal before tax, the tax amount, the tip or service charge, and the final total. Use plain numbers without thousands separators. Use null for any value not clearly printed. Do not guess.`,
+  supplier_invoice: `Read this supplier invoice. Return the name of the business that issued it, its invoice number, the invoice date as YYYY-MM-DD, the due date as YYYY-MM-DD, the ISO 4217 currency code, the subtotal before tax, the tax amount, null for the tip, and the total amount due. Use plain numbers without thousands separators. Use null for any value not clearly printed. Do not guess.`,
+  sales_invoice: `Read this invoice issued by a business to a customer. Return the name of the customer being billed, not the business that issued it, the invoice number, the invoice date as YYYY-MM-DD, the due date as YYYY-MM-DD, the ISO 4217 currency code, the subtotal before tax, the tax amount, null for the tip, and the total amount due. Use plain numbers without thousands separators. Use null for any value not clearly printed. Do not guess.`,
+};
 const receiptSchema = {
   type: "OBJECT",
   properties: {
     vendor: { type: "STRING", nullable: true },
     receipt_date: { type: "STRING", nullable: true },
+    invoice_number: { type: "STRING", nullable: true },
+    due_date: { type: "STRING", nullable: true },
     currency_code: { type: "STRING", nullable: true },
     subtotal: { type: "NUMBER", nullable: true },
     tax_amount: { type: "NUMBER", nullable: true },
     tip_amount: { type: "NUMBER", nullable: true },
     total_amount: { type: "NUMBER", nullable: true },
   },
-  required: ["vendor", "receipt_date", "currency_code", "subtotal", "tax_amount", "tip_amount", "total_amount"],
+  required: ["vendor", "receipt_date", "invoice_number", "due_date", "currency_code", "subtotal", "tax_amount", "tip_amount", "total_amount"],
 };
 
 type ReceiptExtraction = {
   vendor: string | null;
   receipt_date: string | null;
+  invoice_number: string | null;
+  due_date: string | null;
   currency_code: string | null;
   subtotal: number | null;
   tax_amount: number | null;
@@ -563,12 +572,12 @@ function receiptMimeType(storageKey: string): string {
   return mimeType;
 }
 
-async function extractReceipt(model: string, file: Buffer, mimeType: string): Promise<ReceiptExtraction> {
+async function extractReceipt(model: string, file: Buffer, mimeType: string, kind: DocumentKind): Promise<ReceiptExtraction> {
   const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-goog-api-key": required("GEMINI_API_KEY") },
     body: JSON.stringify({
-      contents: [{ parts: [{ inline_data: { mime_type: mimeType, data: file.toString("base64") } }, { text: RECEIPT_PROMPT }] }],
+      contents: [{ parts: [{ inline_data: { mime_type: mimeType, data: file.toString("base64") } }, { text: DOCUMENT_PROMPTS[kind] }] }],
       generationConfig: { responseMimeType: "application/json", responseSchema: receiptSchema, temperature: 0 },
     }),
   });
@@ -579,10 +588,11 @@ async function extractReceipt(model: string, file: Buffer, mimeType: string): Pr
   return JSON.parse(text) as ReceiptExtraction;
 }
 
-function receiptProblems(extraction: ReceiptExtraction): string[] {
+function receiptProblems(extraction: ReceiptExtraction, kind: DocumentKind): string[] {
   const problems: string[] = [];
   if (!extraction.total_amount || extraction.total_amount <= 0) problems.push("total not found");
   if (!extraction.receipt_date || Number.isNaN(Date.parse(extraction.receipt_date))) problems.push("date not found");
+  if (kind !== "receipt" && !extraction.invoice_number?.trim()) problems.push("invoice number not found");
   if (!extraction.currency_code || !SUPPORTED_RECEIPT_CURRENCIES.includes(extraction.currency_code)) problems.push("currency not found");
   if (extraction.subtotal != null && extraction.total_amount != null) {
     const charged = extraction.subtotal + (extraction.tax_amount ?? 0) + (extraction.tip_amount ?? 0);
@@ -611,7 +621,7 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
       .eq("id", payload.receiptId)
       .eq("organization_id", payload.organizationId)
       .eq("status", "pending")
-      .select("storage_key")
+      .select("storage_key,document_kind")
       .maybeSingle();
     if (processing.error) throw processing.error;
     if (!processing.data) {
@@ -621,17 +631,22 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
     claimed = true;
 
     const storageKey = processing.data.storage_key as string;
+    const kind = processing.data.document_kind as DocumentKind;
     const mimeType = receiptMimeType(storageKey);
     const file = await readObject(storageKey);
 
     let modelUsed = RECEIPT_MODELS.primary;
-    let extraction = await extractReceipt(modelUsed, file, mimeType);
-    let problems = receiptProblems(extraction);
+    let extraction = await extractReceipt(modelUsed, file, mimeType, kind);
+    let problems = receiptProblems(extraction, kind);
     if (problems.length) {
       modelUsed = RECEIPT_MODELS.fallback;
-      extraction = await extractReceipt(modelUsed, file, mimeType);
-      problems = receiptProblems(extraction);
+      extraction = await extractReceipt(modelUsed, file, mimeType, kind);
+      problems = receiptProblems(extraction, kind);
     }
+
+    const dueDate = extraction.due_date && /^\d{4}-\d{2}-\d{2}$/.test(extraction.due_date) && !Number.isNaN(Date.parse(extraction.due_date))
+      ? extraction.due_date
+      : null;
 
     const { error: updateError } = await client
       .from("books_receipts")
@@ -639,6 +654,8 @@ export const processReceipt = onRequest({ region: "us-central1", timeoutSeconds:
         status: "ready",
         vendor: extraction.vendor,
         receipt_date: extraction.receipt_date,
+        invoice_number: kind === "receipt" ? null : extraction.invoice_number?.trim() || null,
+        due_date: kind === "receipt" ? null : dueDate,
         currency_code: extraction.currency_code,
         subtotal_amount: extraction.subtotal,
         tax_amount: extraction.tax_amount,
